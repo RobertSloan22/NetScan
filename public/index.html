@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>netscan — local network discovery</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📡</text></svg>" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <h1>netscan</h1>
+      <span class="brand-sub">local network discovery</span>
+    </div>
+
+    <div class="target" id="target">
+      <span class="target-item"><span class="k">interface</span><span class="v" id="t-iface">—</span></span>
+      <span class="target-item"><span class="k">subnet</span><span class="v" id="t-cidr">—</span></span>
+      <span class="target-item"><span class="k">this host</span><span class="v" id="t-self">—</span></span>
+      <span class="target-item"><span class="k">gateway</span><span class="v" id="t-gw">—</span></span>
+    </div>
+
+    <div class="actions">
+      <button id="btn-settings" class="btn ghost" title="Scan settings">Settings</button>
+      <button id="btn-export" class="btn ghost" disabled>Export JSON</button>
+      <button id="btn-scan" class="btn primary">Scan network</button>
+    </div>
+  </header>
+
+  <section class="settings" id="settings" hidden>
+    <label class="field">
+      <span>Interface</span>
+      <select id="opt-interface"></select>
+    </label>
+    <label class="field">
+      <span>Subnet (CIDR)</span>
+      <input id="opt-cidr" type="text" placeholder="auto-detected" spellcheck="false" />
+    </label>
+    <label class="field">
+      <span>Max hosts</span>
+      <input id="opt-maxhosts" type="number" value="1024" min="1" max="4096" />
+    </label>
+    <label class="field">
+      <span>Passive listen (ms)</span>
+      <input id="opt-discovery" type="number" value="6000" min="1000" max="30000" step="500" />
+    </label>
+    <label class="field">
+      <span>Probe timeout (ms)</span>
+      <input id="opt-timeout" type="number" value="700" min="100" max="5000" step="50" />
+    </label>
+    <label class="field">
+      <span>Concurrency</span>
+      <input id="opt-concurrency" type="number" value="96" min="8" max="256" />
+    </label>
+  </section>
+
+  <section class="progress-bar" id="progress-wrap" hidden>
+    <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+    <div class="progress-meta">
+      <span class="phase-chip" id="phase-chip">idle</span>
+      <span id="phase-message">Ready.</span>
+      <button id="btn-cancel" class="btn tiny danger">Cancel</button>
+    </div>
+  </section>
+
+  <section class="stats" id="stats"></section>
+
+  <section class="toolbar">
+    <input id="search" class="search" type="search" placeholder="Filter by name, IP, MAC, vendor, port, service…" spellcheck="false" />
+    <div class="filters" id="type-filters"></div>
+    <div class="view-controls">
+      <label class="sort">
+        <span>Sort</span>
+        <select id="sort">
+          <option value="ip">IP address</option>
+          <option value="name">Name</option>
+          <option value="type">Device type</option>
+          <option value="vendor">Vendor</option>
+          <option value="confidence">Confidence</option>
+          <option value="ports">Open ports</option>
+        </select>
+      </label>
+      <div class="seg" role="tablist">
+        <button class="seg-btn active" data-view="grid" role="tab">Grid</button>
+        <button class="seg-btn" data-view="table" role="tab">Table</button>
+      </div>
+    </div>
+  </section>
+
+  <main id="results">
+    <div class="empty" id="empty">
+      <div class="empty-icon">📡</div>
+      <h2>No scan yet</h2>
+      <p>Press <strong>Scan network</strong> to sweep your local subnet. netscan combines ARP,
+        TCP probing, mDNS/Bonjour, UPnP/SSDP, NetBIOS and HTTP fingerprinting to work out
+        what each device actually is.</p>
+    </div>
+    <div class="grid" id="grid" hidden></div>
+    <div class="table-wrap" id="table-wrap" hidden>
+      <table class="table">
+        <thead>
+          <tr>
+            <th>Device</th><th>IP</th><th>Type</th><th>Vendor</th>
+            <th>MAC</th><th>Open ports</th><th>Seen via</th>
+          </tr>
+        </thead>
+        <tbody id="table-body"></tbody>
+      </table>
+    </div>
+  </main>
+
+  <aside class="drawer" id="drawer" hidden>
+    <div class="drawer-head">
+      <div>
+        <h2 id="d-name">—</h2>
+        <p id="d-sub">—</p>
+      </div>
+      <button class="btn ghost tiny" id="drawer-close">Close</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "name": "netscan",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local network device discovery + fingerprinting with a browser UI. Scanning has no dependencies; the optional explain-this-device agent uses the Anthropic SDK.",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.115.0"
+  }
+}
