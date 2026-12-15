@@ -3,11 +3,10 @@
 Scans your local network, works out what each device actually *is*, explains what the
 findings mean, and renders everything in the browser.
 
-Scanning has no dependencies. The optional explain-this-device agent uses the Anthropic
-SDK — install it once, then run:
+Install the dependencies and start the server with Node.js 18 or later.
 
 ```bash
-npm install && node server/index.js
+npm install && npm start
 ```
 
 Then open <http://127.0.0.1:4380> and press **Scan network**.
@@ -61,14 +60,15 @@ Suggested questions adapt to the device: a printer offers "can anyone on my netw
 print to this?", a box with RDP open offers the remote-control question, an
 unidentified device offers "why could you not identify this?"
 
-Set a key to enable it:
+To enable the agent, add your Anthropic API key to `.env` next to `package.json`.
 
-```bash
-setx ANTHROPIC_API_KEY "sk-ant-..."
+```dotenv
+ANTHROPIC_API_KEY=your-api-key-here
 ```
 
-Restart netscan afterward. Without a key the ask panel says so and disables itself —
-the port explanations keep working.
+Restart netscan after editing `.env`. Git ignores this file. If you already set
+`ANTHROPIC_API_KEY` in your shell, that value takes precedence. Without credentials,
+the ask panel is disabled and the port explanations keep working.
 
 ### Device data is treated as untrusted
 

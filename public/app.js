@@ -27,13 +27,17 @@ const TYPE_META = {
 const state = {
   devices: new Map(),
   target: null,
-  view: 'grid',
+  view: 'radar',
   sort: 'ip',
   search: '',
   typeFilter: new Set(),
   scanning: false,
   selected: null,
   stream: null,
+  scanId: null,
+  options: null,
+  refreshTimer: null,
+  refreshing: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -45,7 +49,7 @@ const el = {
   stats: $('stats'), filters: $('type-filters'), search: $('search'), sort: $('sort'),
   grid: $('grid'), tableWrap: $('table-wrap'), tableBody: $('table-body'),
   empty: $('empty'), drawer: $('drawer'), drawerBody: $('drawer-body'),
-  dName: $('d-name'), dSub: $('d-sub'), scrim: $('scrim'),
+  dName: $('d-name'), dSub: $('d-sub'), toolbar: document.querySelector('.toolbar'),
 };
 
 // ---------------------------------------------------------------- bootstrap
@@ -54,13 +58,22 @@ init();
 
 async function init() {
   wireEvents();
+  wireRadar();
+  render();
   await loadInterfaces();
   await resumeExistingScan();
   connectStream();
 }
 
 function wireEvents() {
-  el.scan.addEventListener('click', startScan);
+  el.scan.addEventListener('click', () => startScan());
+  $('auto-refresh').checked = localStorage.getItem('auto-refresh') !== 'off';
+  $('auto-refresh').onchange = scheduleRefresh;
+  window.addEventListener('storage', event => {
+    if (event.key !== 'auto-refresh') return;
+    $('auto-refresh').checked = event.newValue !== 'off';
+    scheduleRefresh();
+  });
   el.cancel.addEventListener('click', cancelScan);
   el.exportBtn.addEventListener('click', () => { window.location.href = '/api/export'; });
   el.settingsBtn.addEventListener('click', () => { el.settings.hidden = !el.settings.hidden; });
@@ -70,16 +83,32 @@ function wireEvents() {
 
   for (const btn of document.querySelectorAll('.seg-btn')) {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      document.querySelectorAll('.seg-btn').forEach((b) => { b.classList.toggle('active', b === btn); b.setAttribute('aria-selected', b === btn); });
       state.view = btn.dataset.view;
       render();
     });
   }
 
   $('drawer-close').addEventListener('click', closeDrawer);
-  el.scrim.addEventListener('click', closeDrawer);
+  $('reset').onclick = resetFilters;
+  $('overview-chat').onclick = () => {
+    el.dName.textContent = 'Inventory assistant';
+    el.dSub.textContent = $('summary').textContent;
+    el.drawerBody.innerHTML = askPanelHtml();
+    el.drawer.showModal();
+    wireAskPanel();
+  };
+  el.drawer.onclick = e => {
+    if (e.target === el.drawer && e.clientX < el.drawer.getBoundingClientRect().left) closeDrawer();
+  };
+  $('results').onkeydown = e => {
+    if (!e.target.closest("button") && e.target.dataset.ip && ['Enter', ' '].includes(e.key)) {
+      e.preventDefault();
+      openDrawer(e.target.dataset.ip);
+    }
+  };
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeDrawer();
+    if (el.drawer.open || e.target.matches('input,select,textarea')) return;
     if (e.key === '/' && document.activeElement !== el.search) { e.preventDefault(); el.search.focus(); }
   });
 }
@@ -110,7 +139,10 @@ async function resumeExistingScan() {
     const res = await fetch('/api/scan/current');
     const { scan } = await res.json();
     if (!scan) return;
+    state.scanId = scan.id;
+    state.options = scan.options || { interface: scan.target?.interface, cidr: scan.target?.cidr };
     if (scan.target) setTarget(scan.target);
+    if (scan.status === 'complete' || scan.status === 'running') scheduleRefresh();
     for (const d of scan.devices) state.devices.set(d.ip, d);
     state.scanning = scan.status === 'running';
     applyScanningState();
@@ -128,6 +160,7 @@ function connectStream() {
   stream.addEventListener('target', (e) => setTarget(JSON.parse(e.data)));
   stream.addEventListener('device', (e) => {
     const device = JSON.parse(e.data);
+    if (state.refreshing) return;
     state.devices.set(device.ip, device);
     render();
   });
@@ -136,14 +169,24 @@ function connectStream() {
     setPhase(p.phase, p.message, p.scanned, p.total);
     if (p.phase !== 'complete') { state.scanning = true; applyScanningState(); }
   });
-  stream.addEventListener('done', () => {
-    state.scanning = false;
+  stream.addEventListener('done', (event) => {
+    const scan = JSON.parse(event.data);
+    stream.close();
+    state.scanning = state.refreshing = false;
+    if (scan.status === 'complete') {
+      state.devices = new Map(scan.devices.map(device => [device.ip, device]));
+      state.scanId = scan.id;
+      state.options = scan.options || state.options;
+      setPhase('complete', `Updated ${new Date(scan.finishedAt).toLocaleTimeString()} · ${state.devices.size} devices found.`, 1, 1);
+    } else {
+      clearInterval(state.refreshTimer);
+      if (scan.status === 'cancelled') setPhase('cancelled', 'Scan cancelled.');
+      else if (el.phaseChip.textContent !== 'error') setPhase('error', 'Scan failed. Start a new scan to retry.');
+    }
     applyScanningState();
-    setPhase('complete', `Scan complete — ${state.devices.size} devices found.`, 1, 1);
+    render();
   });
   stream.addEventListener('scanerror', (e) => {
-    state.scanning = false;
-    applyScanningState();
     setPhase('error', JSON.parse(e.data).message);
   });
   stream.addEventListener('idle', () => { state.scanning = false; applyScanningState(); });
@@ -155,8 +198,18 @@ function connectStream() {
   };
 }
 
-async function startScan() {
-  const body = {
+function scheduleRefresh() {
+  clearInterval(state.refreshTimer);
+  const enabled = $('auto-refresh').checked;
+  localStorage.setItem('auto-refresh', enabled ? 'on' : 'off');
+  if (!enabled || !state.scanId) return;
+  state.refreshTimer = setInterval(() => {
+    if (!state.scanning) startScan(true);
+  }, 60_000);
+}
+
+async function startScan(refresh = false) {
+  const body = refresh ? { ...state.options, previousId: state.scanId } : {
     interface: $('opt-interface').value || undefined,
     cidr: $('opt-cidr').value.trim() || undefined,
     maxHosts: Number($('opt-maxhosts').value),
@@ -165,11 +218,11 @@ async function startScan() {
     concurrency: Number($('opt-concurrency').value),
   };
 
-  state.devices.clear();
-  render();
+  state.stream?.close();
   state.scanning = true;
+  state.refreshing = refresh;
   applyScanningState();
-  setPhase('starting', 'Starting scan…', 0, 1);
+  setPhase('starting', refresh ? 'Refreshing inventory…' : 'Starting scan…', 0, 1);
 
   try {
     const res = await fetch('/api/scan', {
@@ -177,22 +230,28 @@ async function startScan() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      setPhase('error', err.error || `Scan failed (HTTP ${res.status})`);
-      state.scanning = false;
-      applyScanningState();
-      return;
+    const result = await res.json();
+    if (!res.ok && !(res.status === 409 && result.id)) {
+      throw new Error(result.error || `Scan failed (HTTP ${res.status})`);
+    }
+    state.scanId = result.id;
+    if (!refresh) {
+      state.options = body;
+      state.devices.clear();
+      resetFilters();
+      scheduleRefresh();
     }
     connectStream();
   } catch (err) {
     setPhase('error', err.message);
-    state.scanning = false;
+    state.refreshing = state.scanning = false;
     applyScanningState();
   }
 }
 
 async function cancelScan() {
+  $('auto-refresh').checked = false;
+  scheduleRefresh();
   try { await fetch('/api/scan/cancel', { method: 'POST' }); } catch { /* already gone */ }
   setPhase('cancelling', 'Cancelling…');
 }
@@ -224,9 +283,16 @@ function applyScanningState() {
   el.scan.textContent = state.scanning ? 'Scanning…' : 'Scan network';
   el.cancel.hidden = !state.scanning;
   el.exportBtn.disabled = state.devices.size === 0;
+  if (!state.devices.size) render();
 }
 
 // ---------------------------------------------------------------- rendering
+
+function resetFilters() {
+  state.typeFilter.clear();
+  state.search = el.search.value = '';
+  render();
+}
 
 function render() {
   const all = [...state.devices.values()];
@@ -235,11 +301,20 @@ function render() {
 
   const visible = sortDevices(all.filter(matchesFilters));
 
-  el.empty.hidden = all.length > 0;
+  el.toolbar.hidden = !all.length;
+  $('reset').hidden = !state.search && !state.typeFilter.size;
+  $('scope').hidden = state.view !== 'radar';
+  el.empty.hidden = state.view === 'radar' || visible.length > 0;
+  el.empty.querySelector('h2').textContent = all.length ? 'No matching devices'
+    : state.scanning ? 'Looking for devices…' : 'Ready to discover devices';
+  el.empty.querySelector('p').hidden = !!all.length || state.scanning;
+  $('overview-chat').disabled = !all.length;
+  if (!all.length) $('summary').textContent = 'Start a scan to see your device inventory.';
   el.grid.hidden = state.view !== 'grid' || all.length === 0;
   el.tableWrap.hidden = state.view !== 'table' || all.length === 0;
 
-  if (state.view === 'grid') renderGrid(visible);
+  if (state.view === 'radar') renderRadar(visible);
+  else if (state.view === 'grid') renderGrid(visible);
   else renderTable(visible);
 
   el.exportBtn.disabled = all.length === 0;
@@ -277,12 +352,15 @@ function ipKey(ip) {
 
 function renderStats(all) {
   const identified = all.filter((d) => d.type && d.type !== 'unknown').length;
-  const withMac = all.filter((d) => d.mac).length;
+  const unknown = all.length - identified;
+  if (all.length) $('summary').textContent = unknown
+    ? `${unknown} of ${all.length} devices still need identification. Select a device to review the evidence.`
+    : 'Every device has an estimated type. Select one to see how it was identified.';
   const openPorts = all.reduce((n, d) => n + (d.ports?.length || 0), 0);
   const tiles = [
     { n: all.length, l: 'Devices', accent: true },
     { n: identified, l: 'Identified' },
-    { n: withMac, l: 'With MAC' },
+    { n: unknown, l: 'Unidentified' },
     { n: openPorts, l: 'Open ports' },
     { n: new Set(all.map((d) => d.vendor).filter(Boolean)).size, l: 'Vendors' },
   ];
@@ -319,6 +397,77 @@ function renderFilters(all) {
   }
 }
 
+function wireRadar() {
+  const scope = $('scope');
+  let active = [];
+  function highlight(event) {
+    const button = event.target.closest('button');
+    active.forEach(node => node.classList.remove('linked'));
+    active = [];
+    if (!button) return;
+    const index = button.dataset.index;
+    active = [$('blips').children[index], $('contacts').children[index]];
+    active.forEach(node => node.classList.add('linked'));
+    const partner = active.find(node => node !== button);
+    const pane = partner.closest('#contacts, .scope-scroll');
+    const rect = partner.getBoundingClientRect();
+    const bounds = pane.getBoundingClientRect();
+    if (rect.top < bounds.top || rect.bottom > bounds.bottom ||
+        rect.left < bounds.left || rect.right > bounds.right) {
+      pane.scrollTop += rect.top - bounds.top - (bounds.height - rect.height) / 2;
+      pane.scrollLeft += rect.left - bounds.left - (bounds.width - rect.width) / 2;
+    }
+  }
+  scope.onpointerover = scope.onfocusin = highlight;
+  scope.onpointerleave = () => active.forEach(node => node.classList.remove('linked'));
+  scope.onclick = event => {
+    const button = event.target.closest('button');
+    if (button) openDrawer(button.dataset.ip);
+  };
+}
+
+function renderRadar(devices) {
+  const count = devices.length;
+  $('radar-count').textContent = count;
+  $('radar-help').textContent = count ? 'Select a blip or a device for details.'
+    : state.devices.size ? 'No matches. Try clearing your filters.'
+    : state.scanning ? 'Listening for devices…'
+    : 'Choose Scan network to see devices appear here.';
+  // Each successive ring fits six more targets at roughly constant spacing.
+  let rings = 1;
+  while (3 * rings * (rings + 1) < count) rings++;
+  const dial = $('dial');
+  dial.style.minWidth = (rings + 0.6) * 68 + 'px';
+  const focused = document.activeElement;
+  const restore = $('scope').contains(focused) ? focused.dataset.ip : null;
+  const blips = [];
+  const contacts = [];
+  let ring = 1;
+  devices.forEach((device, index) => {
+    if (index >= 3 * ring * (ring + 1)) ring++;
+    const start = 3 * ring * (ring - 1);
+    const angle = ring * 2.4 + 2 * Math.PI * (index - start) / Math.min(6 * ring, count - start);
+    const radius = 50 * ring / (rings + 0.6);
+    const meta = TYPE_META[device.type] || TYPE_META.unknown;
+    const name = escapeHtml(device.displayName || device.hostname || meta.label);
+    const ip = escapeHtml(device.ip);
+    const attrs = `data-ip="${ip}" data-index="${index}"`;
+    const label = `${name} · ${ip} · ${meta.label}`;
+    blips.push(`<button ${attrs} class="blip" aria-label="${label}" title="${label}"
+      style="--dot:${meta.color};left:${50 + radius * Math.cos(angle)}%;top:${50 + radius * Math.sin(angle)}%">
+      <span>${index + 1}</span></button>`);
+    contacts.push(`<button ${attrs} style="--dot:${meta.color}">
+      <span>${index + 1}</span><div><strong>${name}</strong><small>${ip} · ${meta.label}</small></div>›</button>`);
+  });
+  $('blips').innerHTML = blips.join('');
+  $('contacts').innerHTML = contacts.join('');
+  if (restore) {
+    const index = devices.findIndex(d => d.ip === restore);
+    const container = focused.classList.contains('blip') ? $('blips') : $('contacts');
+    container.children[index]?.focus({ preventScroll: true });
+  }
+}
+
 function renderGrid(devices) {
   el.grid.innerHTML = devices.map(cardHtml).join('');
   for (const card of el.grid.querySelectorAll('.card')) {
@@ -341,7 +490,7 @@ function cardHtml(d) {
 
   return `
   <article class="card${d.isSelf ? ' is-self' : ''}${d.isGateway ? ' is-gateway' : ''}"
-           data-ip="${d.ip}" style="--type-color:${meta.color}">
+           tabindex="0" data-ip="${d.ip}" style="--type-color:${meta.color}">
     <div class="card-head">
       <div class="icon">${meta.icon}</div>
       <div class="card-title">
@@ -372,7 +521,7 @@ function renderTable(devices) {
   el.tableBody.innerHTML = devices.map((d) => {
     const meta = TYPE_META[d.type || 'unknown'];
     const ports = (d.ports || []).map((p) => p.port).join(', ') || '—';
-    return `<tr data-ip="${d.ip}" style="--type-color:${meta.color}">
+    return `<tr tabindex="0" data-ip="${d.ip}" style="--type-color:${meta.color}">
       <td><div class="name-cell"><span class="dot"></span>${escapeHtml(d.displayName || d.ip)}</div></td>
       <td class="mono">${d.ip}</td>
       <td>${meta.icon} ${escapeHtml(d.typeLabel || meta.label)} <span class="mono">${d.confidence || 0}%</span></td>
@@ -398,7 +547,7 @@ function openDrawer(ip) {
   el.dName.textContent = d.displayName || d.ip;
   el.dSub.textContent = `${d.ip}${d.mac ? ` · ${d.mac}` : ''} · ${d.typeLabel || meta.label} (${d.confidence || 0}%)`;
 
-  const sections = [];
+  const sections = [askPanelHtml(d)];
 
   sections.push(section('Identity', dl([
     ['IP address', d.ip],
@@ -429,7 +578,7 @@ function openDrawer(ip) {
     ));
   }
 
-  sections.push(askPanelHtml(d));
+
 
   if (d.ports?.length) {
     sections.push(section('Open TCP ports', `<div class="port-list">${
@@ -475,8 +624,7 @@ function openDrawer(ip) {
   sections.push(section('Raw record', `<pre class="raw">${escapeHtml(JSON.stringify(d, null, 2))}</pre>`));
 
   el.drawerBody.innerHTML = sections.join('');
-  el.drawer.hidden = false;
-  el.scrim.hidden = false;
+  el.drawer.showModal();
 
   wireExplainButtons();
   wireAskPanel(d);
@@ -491,7 +639,7 @@ function wireExplainButtons() {
     btn.addEventListener('click', async () => {
       const token = btn.dataset.token;
       for (const b of el.drawerBody.querySelectorAll('.explainable')) {
-        b.classList.toggle('active', b === btn);
+        { b.classList.toggle('active', b === btn); b.setAttribute('aria-selected', b === btn); };
       }
       out.hidden = false;
       out.innerHTML = '<p class="muted">Looking up…</p>';
@@ -515,47 +663,51 @@ function wireExplainButtons() {
 // ---------------------------------------------------------------- ask the agent
 
 function askPanelHtml(d) {
-  return section('Ask about this device', `
+  return section(d ? '✦ Ask AI about this device' : '✦ Ask AI about device types', `
     <div class="ask">
+      <p class="muted">${d ? 'Device details including network addresses' : 'Only device totals by type'} will be sent to Anthropic along with your question and recent chat when you ask.</p>
       <div class="ask-suggestions" id="ask-suggestions"></div>
-      <form class="ask-form" id="ask-form">
-        <input id="ask-input" type="text" placeholder="Ask anything about ${escapeHtml(d.ip)}…"
-               autocomplete="off" spellcheck="false" />
-        <button class="btn primary tiny" type="submit" id="ask-send">Ask</button>
+      <div class="ask-thread" id="ask-thread" aria-live="polite"></div>
+      <form class="ask-form" id="ask-form" hidden>
+        <input id="ask-input" aria-label="Question" maxlength="2000" placeholder="Ask a question…" autocomplete="off" />
+        <button class="btn primary tiny" type="submit">Ask</button>
       </form>
-      <div class="ask-thread" id="ask-thread"></div>
     </div>`);
 }
 
-function wireAskPanel(device) {
-  const form = document.getElementById('ask-form');
-  const input = document.getElementById('ask-input');
-  const thread = document.getElementById('ask-thread');
-  const suggestions = document.getElementById('ask-suggestions');
-  if (!form) return;
-
+async function wireAskPanel(device) {
+  const form = $('ask-form');
+  const input = $('ask-input');
+  const thread = $('ask-thread');
+  const suggestions = $('ask-suggestions');
   const history = [];
-
-  fetch(`/api/agent/suggestions?ip=${encodeURIComponent(device.ip)}`)
-    .then((r) => (r.ok ? r.json() : null))
-    .then((data) => {
-      if (!data) return;
-      suggestions.innerHTML = data.questions
-        .map((q) => `<button type="button" class="chip ask-chip">${escapeHtml(q)}</button>`).join('');
-      for (const chip of suggestions.querySelectorAll('.ask-chip')) {
-        chip.addEventListener('click', () => ask(chip.textContent.trim()));
-      }
-    })
-    .catch(() => {});
-
-  // Surface the missing-credentials case up front rather than on first question.
-  fetch('/api/agent/status').then((r) => r.json()).then(({ available }) => {
-    if (!available) {
-      thread.innerHTML = `<div class="ask-note">The agent needs an Anthropic API key. Set
-        <code>ANTHROPIC_API_KEY</code> in your environment and restart netscan.
-        Port explanations above work without it.</div>`;
-      input.disabled = true;
-      document.getElementById('ask-send').disabled = true;
+  const controller = new AbortController();
+  el.drawer.addEventListener('close', () => controller.abort(), { once: true });
+  const { signal } = controller;
+  thread.textContent = 'Checking AI availability…';
+  try {
+    const status = await fetch('/api/agent/status', { signal });
+    if (!status.ok) throw new Error();
+    if (!(await status.json()).available) {
+      thread.innerHTML = '<div class="ask-note">To enable AI, set ANTHROPIC_API_KEY in .env and restart NetScan. Device details and port explanations work offline.</div>';
+      return;
+    }
+  } catch {
+    thread.textContent = 'Could not check AI availability. Reopen this panel to retry.';
+    return;
+  }
+  thread.textContent = '';
+  form.hidden = false;
+  const questions = device
+    ? fetch(`/api/agent/suggestions?ip=${encodeURIComponent(device.ip)}`, { signal }).then(r => r.json()).then(data => data.questions)
+    : Promise.resolve(['Summarize my device mix', 'What does unidentified mean?', 'How should I interpret these counts?']);
+  questions.then(items => {
+    for (const q of items) {
+      const chip = document.createElement('button');
+      chip.className = 'chip ask-chip';
+      chip.textContent = q;
+      chip.onclick = () => ask(q);
+      suggestions.append(chip);
     }
   }).catch(() => {});
 
@@ -566,6 +718,8 @@ function wireAskPanel(device) {
   });
 
   async function ask(question) {
+    if (form.inert) return;
+    form.inert = suggestions.inert = true;
     input.value = '';
     thread.insertAdjacentHTML('beforeend',
       `<div class="ask-q">${escapeHtml(question)}</div><div class="ask-a" data-streaming="1"></div>`);
@@ -576,7 +730,8 @@ function wireAskPanel(device) {
       const res = await fetch('/api/agent/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ip: device.ip, question, history }),
+        signal,
+        body: JSON.stringify({ ip: device?.ip, scope: device ? 'device' : 'overview', question, history: history.slice(-6) }),
       });
 
       if (!res.ok || !res.body) {
@@ -590,6 +745,7 @@ function wireAskPanel(device) {
       const decoder = new TextDecoder();
       let buffer = '';
       let answer = '';
+      let finished = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -606,25 +762,29 @@ function wireAskPanel(device) {
             answer += payload.chunk;
             answerEl.textContent = answer;
             thread.scrollTop = thread.scrollHeight;
+          } else if (evMatch[1] === 'done') {
+            finished = true;
           } else if (evMatch[1] === 'agenterror') {
-            answerEl.innerHTML = `<span class="ask-err">${escapeHtml(payload.message)}</span>`;
+            throw new Error(payload.message);
           }
         }
       }
 
-      answerEl.removeAttribute('data-streaming');
-      if (answer) {
-        history.push({ role: 'user', text: question }, { role: 'assistant', text: answer });
-      }
+      if (!finished) throw new Error('Connection interrupted. Please try again.');
+      if (!answer) throw new Error('No answer received. Please try again.');
+      history.push({ role: 'user', text: question }, { role: 'assistant', text: answer });
     } catch (err) {
       answerEl.innerHTML = `<span class="ask-err">${escapeHtml(err.message)}</span>`;
+    } finally {
+      answerEl.removeAttribute('data-streaming');
+      form.inert = suggestions.inert = false;
+      if (!signal.aborted) input.focus();
     }
   }
 }
 
 function closeDrawer() {
-  el.drawer.hidden = true;
-  el.scrim.hidden = true;
+  el.drawer.close();
   state.selected = null;
 }
 

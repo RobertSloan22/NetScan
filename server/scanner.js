@@ -91,6 +91,7 @@ export class Scan extends EventEmitter {
       id: this.id,
       status: this.status,
       startedAt: this.startedAt,
+      options: this.options,
       finishedAt: this.finishedAt,
       progress: this.progress,
       target: this.target || null,

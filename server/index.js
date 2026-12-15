@@ -2,12 +2,15 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
 
 import { agentAvailable, askAboutDevice } from './lib/agent.js';
 import { explain, suggestedQuestions } from './lib/knowledge.js';
 import { Scan, listInterfaces } from './scanner.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.resolve(here, '../.env'), quiet: true });
+
 const PUBLIC_DIR = path.resolve(here, '../public');
 const PORT = Number(process.env.PORT || 4380);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -48,6 +51,10 @@ async function handleApi(req, res, url) {
     case '/api/scan': {
       if (req.method !== 'POST') return json(res, 405, { error: 'Use POST' });
       const body = await readJson(req);
+      // Tabs refreshing the same snapshot should share the next scan.
+      if (body.previousId && currentScan && currentScan.id !== body.previousId) {
+        return json(res, 409, { error: 'Newer scan available', id: currentScan.id });
+      }
       if (currentScan && currentScan.status === 'running') {
         return json(res, 409, { error: 'A scan is already running', id: currentScan.id });
       }
@@ -61,6 +68,8 @@ async function handleApi(req, res, url) {
         concurrency: clamp(body.concurrency, 8, 256, 96),
       });
       scans.set(scan.id, scan);
+      if (scans.size > 10) scans.delete(scans.keys().next().value);
+      scan.on('error', () => { /* A scan may fail before an event stream attaches. */ });
       currentScan = scan;
       scan.run();
       return json(res, 202, { id: scan.id });
@@ -107,8 +116,10 @@ async function handleApi(req, res, url) {
       if (req.method !== 'POST') return json(res, 405, { error: 'Use POST' });
       const body = await readJson(req);
       const scan = currentScan;
-      const device = scan?.devices.get(body.ip);
-      if (!device) return json(res, 404, { error: `No scanned device at ${body.ip}` });
+      const overview = body.scope === 'overview';
+      const device = overview ? null : scan?.devices.get(body.ip);
+      if (overview && !scan?.devices.size) return json(res, 400, { error: 'No devices yet' });
+      if (!overview && !device) return json(res, 404, { error: `No scanned device at ${body.ip}` });
       const question = String(body.question || '').slice(0, 2000).trim();
       if (!question) return json(res, 400, { error: 'A question is required' });
       return streamAgent(req, res, device, question, Array.isArray(body.history) ? body.history.slice(-6) : []);
@@ -137,11 +148,12 @@ async function streamAgent(req, res, device, question, history) {
 
   // Abort the upstream request if the user closes the drawer mid-answer.
   const controller = new AbortController();
-  req.on('close', () => controller.abort());
+  res.on('close', () => controller.abort());
 
   try {
     const result = await askAboutDevice({
       device,
+      inventory: device ? undefined : currentScan.devices.values(),
       question,
       history,
       signal: controller.signal,

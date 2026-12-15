@@ -1,7 +1,6 @@
 node_modules/
 
-# Never commit credentials. The API key belongs in the environment
-# (setx ANTHROPIC_API_KEY "..."), not in a file inside the project.
+# Keep local credentials out of Git.
 .env
 .env.*
 data/oui.txt

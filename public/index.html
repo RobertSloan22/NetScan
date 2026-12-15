@@ -11,7 +11,7 @@
   <header class="topbar">
     <div class="brand">
       <span class="brand-dot" aria-hidden="true"></span>
-      <h1>netscan</h1>
+      <h1>NetScan</h1>
       <span class="brand-sub">local network discovery</span>
     </div>
 
@@ -65,10 +65,17 @@
     </div>
   </section>
 
-  <section class="stats" id="stats"></section>
+  <section class="overview">
+    <div><h2>Network overview</h2><p id="summary" aria-live="polite">Start a scan to see your device inventory.</p>
+        <label class="refresh-control"><input type="checkbox" id="auto-refresh" checked>Rescan every minute</label>
+    </div>
+    <button class="btn" id="overview-chat">✦ Ask AI</button>
+  </section>
+  <section class="stats"  id="stats"></section>
 
-  <section class="toolbar">
-    <input id="search" class="search" type="search" placeholder="Filter by name, IP, MAC, vendor, port, service…" spellcheck="false" />
+  <section class="toolbar" hidden>
+    <button class="btn tiny" hidden id="reset">Clear filters</button>
+    <input id="search" aria-label="Filter devices" class="search" type="search" placeholder="Filter by name, IP, MAC, vendor, port, service…" spellcheck="false" />
     <div class="filters" id="type-filters"></div>
     <div class="view-controls">
       <label class="sort">
@@ -83,7 +90,8 @@
         </select>
       </label>
       <div class="seg" role="tablist">
-        <button class="seg-btn active" data-view="grid" role="tab">Grid</button>
+        <button class="seg-btn active" data-view="radar" role="tab" aria-selected="true">Radar</button>
+        <button class="seg-btn" data-view="grid" role="tab">Grid</button>
         <button class="seg-btn" data-view="table" role="tab">Table</button>
       </div>
     </div>
@@ -91,12 +99,23 @@
 
   <main id="results">
     <div class="empty" id="empty">
-      <div class="empty-icon">📡</div>
-      <h2>No scan yet</h2>
-      <p>Press <strong>Scan network</strong> to sweep your local subnet. netscan combines ARP,
-        TCP probing, mDNS/Bonjour, UPnP/SSDP, NetBIOS and HTTP fingerprinting to work out
-        what each device actually is.</p>
+      <div class="radar" aria-hidden="true"></div>
+      <h2>Ready to discover devices</h2>
+      <p>Choose Scan network to see devices on your local network. Select a device to explore its details or ask AI about it.</p>
     </div>
+    <section id="scope" aria-label="Device radar">
+      <div class="scope-map">
+        <div class="scope-scroll">
+          <div id="dial"><div class="sweep"></div><div id="blips"></div></div>
+        </div>
+        <small>Illustrative positions · No distance or direction data</small>
+      </div>
+      <div class="roster">
+        <h2>Device radar <span id="radar-count"></span></h2>
+        <p id="radar-help"></p>
+        <div id="contacts"></div>
+      </div>
+    </section>
     <div class="grid" id="grid" hidden></div>
     <div class="table-wrap" id="table-wrap" hidden>
       <table class="table">
@@ -111,7 +130,7 @@
     </div>
   </main>
 
-  <aside class="drawer" id="drawer" hidden>
+  <dialog class="drawer" id="drawer" aria-labelledby="d-name">
     <div class="drawer-head">
       <div>
         <h2 id="d-name">—</h2>
@@ -120,8 +139,7 @@
       <button class="btn ghost tiny" id="drawer-close">Close</button>
     </div>
     <div class="drawer-body" id="drawer-body"></div>
-  </aside>
-  <div class="scrim" id="scrim" hidden></div>
+  </dialog>
 
   <script type="module" src="/app.js"></script>
 </body>
